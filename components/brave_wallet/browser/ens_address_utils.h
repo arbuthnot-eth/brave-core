@@ -20,6 +20,10 @@ namespace brave_wallet {
 // ENSIP-9 coin type for Ethereum mainnet.
 inline constexpr uint32_t kEnsEthCoinType = 60;
 
+// ENSIP-19 default EVM coin type (ENSIP-11 with chainId 0). Names set this
+// record to mean "this address on any EVM chain".
+inline constexpr uint32_t kEnsDefaultEvmCoinType = 0x80000000;
+
 // ENS coin type for `coin` on `chain_id`: 60 for Ethereum mainnet and its L1
 // testnets, ENSIP-11 (0x80000000 | chainId) for other EVM chains, SLIP-44 for
 // non-EVM mainnets.
