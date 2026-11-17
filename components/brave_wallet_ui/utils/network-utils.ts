@@ -45,6 +45,37 @@ export const networkSupportsAccount = (
   )
 }
 
+/**
+ * Whether ENS names can be resolved for sends on `network`. Matches the
+ * networks JsonRpcService.EnsGetAddr supports: every EVM chain, and the
+ * mainnet of each other coin, because ENS records hold mainnet addresses.
+ */
+export const isEnsSupportedNetwork = (
+  network: Pick<BraveWallet.NetworkInfo, 'coin' | 'chainId'>,
+) => {
+  switch (network.coin) {
+    case BraveWallet.CoinType.ETH:
+      return true
+    case BraveWallet.CoinType.SOL:
+      return network.chainId === BraveWallet.SOLANA_MAINNET
+    case BraveWallet.CoinType.FIL:
+      return network.chainId === BraveWallet.FILECOIN_MAINNET
+    case BraveWallet.CoinType.BTC:
+      return network.chainId === BraveWallet.BITCOIN_MAINNET
+    case BraveWallet.CoinType.ZEC:
+      return network.chainId === BraveWallet.Z_CASH_MAINNET
+    case BraveWallet.CoinType.ADA:
+      return network.chainId === BraveWallet.CARDANO_MAINNET
+    case BraveWallet.CoinType.DOT:
+      return (
+        network.chainId === BraveWallet.POLKADOT_MAINNET
+        || network.chainId === BraveWallet.POLKADOT_MAINNET_ASSET_HUB
+      )
+    default:
+      return false
+  }
+}
+
 export const filterNetworksForAccount = (
   networks: BraveWallet.NetworkInfo[],
   accountId: BraveWallet.AccountId,

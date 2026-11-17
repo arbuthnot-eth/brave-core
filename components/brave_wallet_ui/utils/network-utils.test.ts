@@ -9,6 +9,7 @@ import {
   getTokensNetwork,
   getCoinFromTxDataUnion,
   networkSupportsAccount,
+  isEnsSupportedNetwork,
 } from './network-utils'
 import {
   mockBitcoinMainnet,
@@ -140,5 +141,40 @@ describe('getCoinFromTxDataUnion', () => {
         btcTxData: {} as BraveWallet.BtcTxData,
       }),
     ).toEqual(BraveWallet.CoinType.BTC)
+  })
+})
+
+describe('isEnsSupportedNetwork', () => {
+  it('supports every EVM chain', () => {
+    for (const chainId of [
+      BraveWallet.MAINNET_CHAIN_ID,
+      BraveWallet.BASE_MAINNET_CHAIN_ID,
+      BraveWallet.SEPOLIA_CHAIN_ID,
+    ]) {
+      expect(
+        isEnsSupportedNetwork({ coin: BraveWallet.CoinType.ETH, chainId }),
+      ).toBe(true)
+    }
+  })
+
+  it('supports other coins on mainnet only', () => {
+    const cases: Array<[BraveWallet.CoinType, string, boolean]> = [
+      [BraveWallet.CoinType.SOL, BraveWallet.SOLANA_MAINNET, true],
+      [BraveWallet.CoinType.SOL, BraveWallet.SOLANA_TESTNET, false],
+      [BraveWallet.CoinType.BTC, BraveWallet.BITCOIN_MAINNET, true],
+      [BraveWallet.CoinType.BTC, BraveWallet.BITCOIN_TESTNET, false],
+      [BraveWallet.CoinType.ZEC, BraveWallet.Z_CASH_MAINNET, true],
+      [BraveWallet.CoinType.ZEC, BraveWallet.Z_CASH_TESTNET, false],
+      [BraveWallet.CoinType.ADA, BraveWallet.CARDANO_MAINNET, true],
+      [BraveWallet.CoinType.ADA, BraveWallet.CARDANO_TESTNET, false],
+      [BraveWallet.CoinType.FIL, BraveWallet.FILECOIN_MAINNET, true],
+      [BraveWallet.CoinType.FIL, BraveWallet.FILECOIN_TESTNET, false],
+      [BraveWallet.CoinType.DOT, BraveWallet.POLKADOT_MAINNET, true],
+      [BraveWallet.CoinType.DOT, BraveWallet.POLKADOT_MAINNET_ASSET_HUB, true],
+      [BraveWallet.CoinType.DOT, BraveWallet.POLKADOT_TESTNET, false],
+    ]
+    for (const [coin, chainId, supported] of cases) {
+      expect(isEnsSupportedNetwork({ coin, chainId })).toBe(supported)
+    }
   })
 })
