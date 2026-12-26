@@ -138,6 +138,46 @@ std::optional<uint64_t> ParsePositiveIntField(const base::DictValue& dict,
   return static_cast<uint64_t>(int_val);
 }
 
+// Entries failing with these errors are well-formed offers we don't implement.
+bool IsUnsupportedOfferError(X402ParseError error) {
+  switch (error) {
+    case X402ParseError::kUnsupportedScheme:
+    case X402ParseError::kUnsupportedNetwork:
+    case X402ParseError::kUnsupportedAssetTransferMethod:
+    case X402ParseError::kUnsupportedPaymentFlow:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Checks the protocol-reserved `extra` keys. An omitted key means the default,
+// which is the only value supported for either key.
+base::expected<void, X402ParseError> CheckReservedExtraKeys(
+    const base::DictValue& extra,
+    mojom::CoinType coin) {
+  if (const base::Value* method_val = extra.Find("assetTransferMethod")) {
+    const std::string* method = method_val->GetIfString();
+    if (!method) {
+      return base::unexpected(X402ParseError::kInvalidJson);
+    }
+    if (coin != mojom::CoinType::ETH ||
+        *method != kX402AssetTransferMethodEip3009) {
+      return base::unexpected(X402ParseError::kUnsupportedAssetTransferMethod);
+    }
+  }
+  if (const base::Value* flow_val = extra.Find("paymentFlow")) {
+    const std::string* flow = flow_val->GetIfString();
+    if (!flow) {
+      return base::unexpected(X402ParseError::kInvalidJson);
+    }
+    if (*flow != kX402PaymentFlowAuthorization) {
+      return base::unexpected(X402ParseError::kUnsupportedPaymentFlow);
+    }
+  }
+  return base::ok();
+}
+
 bool IsValidResourceUrl(std::string_view resource) {
   if (resource.empty() || resource.size() > 2048) {
     return false;
@@ -172,6 +212,19 @@ base::expected<X402PaymentRequirements, X402ParseError> ParseRequirementEntry(
   const auto network = ResolveNetwork(*network_str, x402_version);
   if (!network) {
     return base::unexpected(X402ParseError::kUnsupportedNetwork);
+  }
+
+  const base::DictValue* extra = nullptr;
+  if (const base::Value* extra_val = entry.Find("extra")) {
+    extra = extra_val->GetIfDict();
+    if (!extra) {
+      return base::unexpected(X402ParseError::kInvalidJson);
+    }
+    // Checked before the remaining fields, whose format may depend on them.
+    if (auto supported = CheckReservedExtraKeys(*extra, network->coin);
+        !supported.has_value()) {
+      return base::unexpected(supported.error());
+    }
   }
 
   // v1 uses `maxAmountRequired`; v2 uses `amount`. Reject conflicting dual
@@ -276,29 +329,25 @@ base::expected<X402PaymentRequirements, X402ParseError> ParseRequirementEntry(
   }
   req.resource = std::string(resource_url);
 
+  // Display-only metadata has no length limit in the spec, so an oversized
+  // value is dropped rather than failing the payment.
   if (const std::string* desc = entry.FindString("description")) {
-    if (desc->size() > kMaxMetadataStringLength) {
-      return base::unexpected(X402ParseError::kInvalidJson);
+    if (desc->size() <= kMaxMetadataStringLength) {
+      req.description = *desc;
     }
-    req.description = *desc;
   } else if (!envelope_description.empty()) {
     req.description = std::string(envelope_description);
   }
 
   if (const std::string* mime = entry.FindString("mimeType")) {
-    if (mime->size() > kMaxMetadataStringLength) {
-      return base::unexpected(X402ParseError::kInvalidJson);
+    if (mime->size() <= kMaxMetadataStringLength) {
+      req.mime_type = *mime;
     }
-    req.mime_type = *mime;
   } else if (!envelope_mime_type.empty()) {
     req.mime_type = std::string(envelope_mime_type);
   }
 
-  if (const base::Value* extra_val = entry.Find("extra")) {
-    const base::DictValue* extra = extra_val->GetIfDict();
-    if (!extra) {
-      return base::unexpected(X402ParseError::kInvalidJson);
-    }
+  if (extra) {
     if (const base::Value* name_val = extra->Find("name")) {
       const std::string* name = name_val->GetIfString();
       if (!name || name->empty() || name->size() > kMaxTokenMetadataLength) {
@@ -384,16 +433,14 @@ ParseX402PaymentRequiredHeader(std::string_view header_value) {
       }
       envelope_resource = *url;
       if (const std::string* desc = resource_dict->FindString("description")) {
-        if (desc->size() > kMaxMetadataStringLength) {
-          return base::unexpected(X402ParseError::kInvalidJson);
+        if (desc->size() <= kMaxMetadataStringLength) {
+          envelope_description = *desc;
         }
-        envelope_description = *desc;
       }
       if (const std::string* mime = resource_dict->FindString("mimeType")) {
-        if (mime->size() > kMaxMetadataStringLength) {
-          return base::unexpected(X402ParseError::kInvalidJson);
+        if (mime->size() <= kMaxMetadataStringLength) {
+          envelope_mime_type = *mime;
         }
-        envelope_mime_type = *mime;
       }
     } else if (const std::string* resource_str = resource_val->GetIfString()) {
       if (!IsValidResourceUrl(*resource_str)) {
@@ -413,6 +460,7 @@ ParseX402PaymentRequiredHeader(std::string_view header_value) {
 
   std::vector<X402PaymentRequirements> requirements;
   requirements.reserve(accepts->size());
+  std::optional<X402ParseError> first_unsupported_error;
 
   for (const base::Value& item : *accepts) {
     const base::DictValue* entry = item.GetIfDict();
@@ -423,9 +471,19 @@ ParseX402PaymentRequiredHeader(std::string_view header_value) {
                                         envelope_resource, envelope_description,
                                         envelope_mime_type);
     if (!parsed.has_value()) {
-      return base::unexpected(parsed.error());
+      if (!IsUnsupportedOfferError(parsed.error())) {
+        return base::unexpected(parsed.error());
+      }
+      if (!first_unsupported_error) {
+        first_unsupported_error = parsed.error();
+      }
+      continue;
     }
     requirements.push_back(std::move(*parsed));
+  }
+
+  if (requirements.empty()) {
+    return base::unexpected(*first_unsupported_error);
   }
 
   return requirements;
@@ -433,7 +491,7 @@ ParseX402PaymentRequiredHeader(std::string_view header_value) {
 
 base::expected<void, X402ParseError> ValidateX402PaymentPolicy(
     const X402PaymentRequirements& req,
-    uint256_t origin_spend_cap,
+    const X402SpendCap& spend_cap,
     uint64_t max_allowed_timeout_seconds) {
   if (req.scheme != kX402SchemeExact) {
     return base::unexpected(X402ParseError::kUnsupportedScheme);
@@ -443,7 +501,14 @@ base::expected<void, X402ParseError> ValidateX402PaymentPolicy(
     return base::unexpected(X402ParseError::kZeroAmount);
   }
 
-  if (origin_spend_cap == 0u || req.max_amount_required > origin_spend_cap) {
+  // `asset` is chosen by the server, so the cap must not apply to a token with
+  // different decimals or value.
+  if (req.chain_id != spend_cap.chain_id || req.asset != spend_cap.asset) {
+    return base::unexpected(X402ParseError::kAssetNotAllowed);
+  }
+
+  if (spend_cap.max_amount == 0u ||
+      req.max_amount_required > spend_cap.max_amount) {
     return base::unexpected(X402ParseError::kExceedsOriginSpendCap);
   }
 

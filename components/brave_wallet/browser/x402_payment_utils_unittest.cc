@@ -9,9 +9,11 @@
 #include <cstdint>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "base/base64.h"
+#include "base/strings/strcat.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/values.h"
 #include "brave/components/brave_wallet/common/brave_wallet.mojom.h"
@@ -86,6 +88,33 @@ std::array<uint8_t, kX402Eip3009NonceLength> MakeTestNonce() {
     nonce[i] = static_cast<uint8_t>(i + 1);
   }
   return nonce;
+}
+
+X402SpendCap BaseUsdcCap(uint256_t max_amount) {
+  return {.chain_id = mojom::kBaseMainnetChainId,
+          .asset = kBaseUsdcAddress,
+          .max_amount = max_amount};
+}
+
+// Returns a well-formed v2 Base USDC entry with the given scheme, network and
+// additional `extra` members.
+std::string MakeEntry(std::string_view scheme,
+                      std::string_view network,
+                      std::string_view more_extra = "") {
+  return base::StrCat(
+      {R"({"scheme": ")", scheme, R"(", "network": ")", network,
+       R"(", "amount": "100", "payTo": ")", kPayeeAddress, R"(", "asset": ")",
+       kBaseUsdcAddress,
+       R"(", "maxTimeoutSeconds": 60, "extra": {"name": "USD Coin", )",
+       R"("version": "2")", more_extra, "}}"});
+}
+
+std::string MakeChallenge(std::string_view entries,
+                          std::string_view description = "") {
+  return base::StrCat(
+      {R"({"x402Version": 2, "resource": {"url": "https://api.example.com/a", )",
+       R"("description": ")", description, R"("}, "accepts": [)", entries,
+       "]}"});
 }
 
 }  // namespace
@@ -394,29 +423,98 @@ TEST(X402PaymentUtilsTest, ValidateX402PaymentPolicy) {
 
   // Within spend cap (100000 <= 500000) and timeout (300 <= 300).
   EXPECT_TRUE(
-      ValidateX402PaymentPolicy(req, uint256_t{500000u}, 300u).has_value());
+      ValidateX402PaymentPolicy(req, BaseUsdcCap(500000u), 300u).has_value());
   // Exact boundary match passes.
   EXPECT_TRUE(
-      ValidateX402PaymentPolicy(req, uint256_t{100000u}, 300u).has_value());
+      ValidateX402PaymentPolicy(req, BaseUsdcCap(100000u), 300u).has_value());
 
   // Exceeds origin spend cap.
-  EXPECT_EQ(ValidateX402PaymentPolicy(req, uint256_t{99999u}, 300u).error(),
+  EXPECT_EQ(ValidateX402PaymentPolicy(req, BaseUsdcCap(99999u), 300u).error(),
             X402ParseError::kExceedsOriginSpendCap);
-  EXPECT_EQ(ValidateX402PaymentPolicy(req, uint256_t{0u}, 300u).error(),
+  EXPECT_EQ(ValidateX402PaymentPolicy(req, BaseUsdcCap(0u), 300u).error(),
             X402ParseError::kExceedsOriginSpendCap);
 
   // Exceeds allowed timeout ceiling.
-  EXPECT_EQ(ValidateX402PaymentPolicy(req, uint256_t{500000u}, 120u).error(),
+  EXPECT_EQ(ValidateX402PaymentPolicy(req, BaseUsdcCap(500000u), 120u).error(),
             X402ParseError::kTimeoutOutOfBounds);
-  EXPECT_EQ(ValidateX402PaymentPolicy(req, uint256_t{500000u}, 0u).error(),
+  EXPECT_EQ(ValidateX402PaymentPolicy(req, BaseUsdcCap(500000u), 0u).error(),
             X402ParseError::kTimeoutOutOfBounds);
 
   // Mutated zero amount rejected by policy defense-in-depth.
   X402PaymentRequirements zero_req = req;
   zero_req.max_amount_required = 0u;
   EXPECT_EQ(
-      ValidateX402PaymentPolicy(zero_req, uint256_t{500000u}, 300u).error(),
+      ValidateX402PaymentPolicy(zero_req, BaseUsdcCap(500000u), 300u).error(),
       X402ParseError::kZeroAmount);
+}
+
+TEST(X402PaymentUtilsTest, SkipsUnsupportedOffers) {
+  const std::string good = MakeEntry("exact", "eip155:8453");
+  const std::string permit2 = MakeEntry(
+      "exact", "eip155:8453", R"(, "assetTransferMethod": "permit2")");
+  const std::string escrow =
+      MakeEntry("exact", "eip155:8453", R"(, "paymentFlow": "escrow")");
+
+  for (const std::string& unsupported :
+       {MakeEntry("upto", "eip155:8453"), MakeEntry("exact", "eip155:99999999"),
+        permit2, escrow}) {
+    SCOPED_TRACE(unsupported);
+    for (const std::string& entries :
+         {base::StrCat({unsupported, ",", good}),
+          base::StrCat({good, ",", unsupported})}) {
+      auto parsed = ParseX402PaymentRequiredHeader(MakeChallenge(entries));
+      ASSERT_TRUE(parsed.has_value());
+      ASSERT_EQ(parsed->size(), 1u);
+      EXPECT_EQ(parsed->at(0).chain_id, mojom::kBaseMainnetChainId);
+    }
+  }
+
+  // With nothing usable, the first entry's reason is reported.
+  EXPECT_EQ(ParseX402PaymentRequiredHeader(
+                MakeChallenge(base::StrCat({permit2, ",", escrow})))
+                .error(),
+            X402ParseError::kUnsupportedAssetTransferMethod);
+  EXPECT_EQ(ParseX402PaymentRequiredHeader(MakeChallenge(escrow)).error(),
+            X402ParseError::kUnsupportedPaymentFlow);
+
+  // A malformed entry is not skipped.
+  EXPECT_EQ(ParseX402PaymentRequiredHeader(
+                MakeChallenge(
+                    base::StrCat({good, ",",
+                                  MakeEntry("exact", "eip155:8453",
+                                            R"(, "assetTransferMethod": 1)")})))
+                .error(),
+            X402ParseError::kInvalidJson);
+}
+
+TEST(X402PaymentUtilsTest, AcceptsExplicitDefaultsInExtra) {
+  auto parsed = ParseX402PaymentRequiredHeader(MakeChallenge(MakeEntry(
+      "exact", "eip155:8453",
+      R"(, "assetTransferMethod": "eip3009", "paymentFlow": "authorization")")));
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->size(), 1u);
+}
+
+TEST(X402PaymentUtilsTest, DropsOversizedDescription) {
+  auto parsed = ParseX402PaymentRequiredHeader(
+      MakeChallenge(MakeEntry("exact", "eip155:8453"), std::string(257, 'a')));
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->at(0).description, "");
+}
+
+TEST(X402PaymentUtilsTest, SpendCapIsBoundToAsset) {
+  auto parsed = ParseX402PaymentRequiredHeader(kBaseUsdcV2Json);
+  ASSERT_TRUE(parsed.has_value());
+
+  X402SpendCap other_asset = BaseUsdcCap(500000u);
+  other_asset.asset = kEthMainnetUsdcAddress;
+  EXPECT_EQ(ValidateX402PaymentPolicy(parsed->at(0), other_asset, 300u).error(),
+            X402ParseError::kAssetNotAllowed);
+
+  X402SpendCap other_chain = BaseUsdcCap(500000u);
+  other_chain.chain_id = mojom::kMainnetChainId;
+  EXPECT_EQ(ValidateX402PaymentPolicy(parsed->at(0), other_chain, 300u).error(),
+            X402ParseError::kAssetNotAllowed);
 }
 
 TEST(X402PaymentUtilsTest, BuildEip3009AuthorizationTypedDataMatchesEip712) {

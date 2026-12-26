@@ -30,6 +30,8 @@ inline constexpr uint64_t kX402AbsoluteMaxTimeoutSeconds = 3600;
 inline constexpr size_t kX402Eip3009NonceLength = 32;
 
 inline constexpr char kX402SchemeExact[] = "exact";
+inline constexpr char kX402AssetTransferMethodEip3009[] = "eip3009";
+inline constexpr char kX402PaymentFlowAuthorization[] = "authorization";
 
 enum class X402ParseError {
   kInvalidBase64,
@@ -37,11 +39,14 @@ enum class X402ParseError {
   kUnsupportedVersion,
   kUnsupportedScheme,
   kUnsupportedNetwork,
+  kUnsupportedAssetTransferMethod,
+  kUnsupportedPaymentFlow,
   kInvalidPayTo,
   kInvalidAsset,
   kInvalidAmount,
   kZeroAmount,
   kTimeoutOutOfBounds,
+  kAssetNotAllowed,
   kExceedsOriginSpendCap,
 };
 
@@ -94,17 +99,30 @@ struct X402PaymentRequirements {
   std::string token_version;
 };
 
+// Per-payment limit an origin has been granted for a single asset. Atomic units
+// are only meaningful for a known token, so a limit always names its asset.
+struct X402SpendCap {
+  // Brave Wallet chain_id, e.g. "0x2105".
+  std::string chain_id;
+  // Asset in the normalized form used by `X402PaymentRequirements::asset`.
+  std::string asset;
+  uint256_t max_amount{0u};
+};
+
 // Parses an HTTP 402 `PAYMENT-REQUIRED` header (strict Base64-encoded JSON per
 // x402 v1/v2) or a raw JSON 402 response body into strictly validated payment
-// requirements.
+// requirements. Entries offering a scheme, network, asset transfer method or
+// payment flow that is not implemented are skipped, as the x402 spec
+// recommends. If no entry is supported, the first entry's error is returned. A
+// malformed entry that is otherwise supported rejects the whole challenge.
 base::expected<std::vector<X402PaymentRequirements>, X402ParseError>
 ParseX402PaymentRequiredHeader(std::string_view header_value);
 
 // Validates a parsed payment requirement against Brave Pay browser-process
-// safety policies (per-origin spend cap, timeout ceiling, non-zero invariants).
+// safety policies (per-asset spend cap, timeout ceiling, non-zero invariants).
 base::expected<void, X402ParseError> ValidateX402PaymentPolicy(
     const X402PaymentRequirements& req,
-    uint256_t origin_spend_cap,
+    const X402SpendCap& spend_cap,
     uint64_t max_allowed_timeout_seconds);
 
 // Constructs a canonical EIP-712 v4 `TransferWithAuthorization` (EIP-3009)
